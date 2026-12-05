@@ -379,6 +379,15 @@ class Snapshot:
         # 进度门槛字典：progress_flag(字符串) -> 中文描述
         self.progress_labels: dict[str, str] = tables.get("progress_labels") or {}
 
+        # ---- 2.0.0 新增：崛起防具 与 荒野数据 ----
+        # 全部按需加载：旧快照没有这些表时留空，查询会明确回「暂无数据」，
+        # 不会因为缺表而报错（这是 data.py 一直以来的约定）。
+        self.armor: dict[str, dict] = tables.get("armor") or {}
+        self.wilds_items: dict[str, dict] = tables.get("wilds_items") or {}
+        self.wilds_monsters: dict[str, dict] = tables.get("wilds_monsters") or {}
+        # 这两块数据的来源与边界说明，卡片脚注要用
+        self.extra_meta: dict = tables.get("extra_meta") or {}
+
         # 繁→简映射供模块级 _normalize() 使用（它就是为查询服务的）
         global _TRAD_SIMP
         _TRAD_SIMP = tables.get("trad_simp") or {}
@@ -395,6 +404,14 @@ class Snapshot:
         # 以及 系列名 -> 该系列的武器（用户会按「伞鸟枪」这样按系列找）
         self._children: dict[str, list[str]] = {}
         self._by_series: dict[str, list[str]] = {}
+
+        # 2.0.0：防具与荒野的索引
+        self._armor_by_name: dict[str, list[str]] = {}
+        self._armor_by_series: dict[str, list[str]] = {}
+        # 技能 -> [(防具键, 该防具提供的等级)]；「/mh 技能」的新分栏要用
+        self._armor_by_skill: dict[str, list[tuple[str, int]]] = {}
+        self._wilds_item_by_name: dict[str, list[str]] = {}
+        self._wilds_monster_by_name: dict[str, list[str]] = {}
 
         self._build_indices()
         self._build_recipe_index()
@@ -431,6 +448,26 @@ class Snapshot:
             name = (quest.get("name") or "").strip()
             if name:
                 self._quest_by_name.setdefault(name, []).append(int(quest["quest_no"]))
+
+        # ---- 2.0.0：防具与荒野 ----
+        for key, piece in self.armor.items():
+            name = (piece.get("name") or "").strip()
+            if name:
+                self._armor_by_name.setdefault(name, []).append(key)
+            series = (piece.get("series") or "").strip()
+            if series:
+                self._armor_by_series.setdefault(series, []).append(key)
+            for skill in piece.get("skills") or []:
+                skill_name = (skill.get("name") or "").strip()
+                if skill_name:
+                    self._armor_by_skill.setdefault(skill_name, []).append(
+                        (key, int(skill.get("level") or 1))
+                    )
+
+        for name in self.wilds_items:
+            self._wilds_item_by_name.setdefault(name, []).append(name)
+        for name, monster in self.wilds_monsters.items():
+            self._wilds_monster_by_name.setdefault(name, []).append(name)
 
     # ---- 素材 -----------------------------------------------------------
 
@@ -947,6 +984,9 @@ class Snapshot:
             "small_monsters": len(self.small_monsters),
             "quests": len(self.quests_raw),
             "maps": len(self.maps),
+            "armor": len(self.armor),
+            "wilds_items": len(self.wilds_items),
+            "wilds_monsters": len(self.wilds_monsters),
         }
 
     def rare_material_names(self, limit: int = 8) -> list[str]:
@@ -960,6 +1000,97 @@ class Snapshot:
                 if len(names) >= limit:
                     return names
         return names
+
+    # ---- 防具（2.0.0）----------------------------------------------------
+    # 注意：`self.armor` 是「键 -> 防具记录」的字典本身，不另设同名方法。
+
+    def search_armor(self, query: str, limit: int = 12) -> list[Match]:
+        """按防具全名匹配。"""
+        return self._search(query, self._armor_by_name, self.armor, limit)
+
+    def armor_series_names(self) -> list[str]:
+        return sorted(self._armor_by_series)
+
+    def match_armor_series(self, query: str) -> list[str]:
+        """系列名匹配：精确 → 前缀 → 包含 → 模糊。"""
+        text = (query or "").strip()
+        if not text:
+            return []
+        names = self.armor_series_names()
+        exact = [n for n in names if n == text]
+        if exact:
+            return exact
+        prefix = [n for n in names if n.startswith(text)]
+        if prefix:
+            return prefix
+        contains = [n for n in names if text in n]
+        if contains:
+            return contains
+        scored: list[tuple[int, int, str]] = []
+        for name in names:
+            score = _score(text, name)
+            if score is not None:
+                scored.append((score, len(name), name))
+        scored.sort()
+        return [name for _score_value, _length, name in scored[:4]]
+
+    def armor_in_series(self, series: str) -> list[dict]:
+        """某个系列的全部防具，按 头→胸→腕→腰→脚 排序。"""
+        order = {"head": 0, "chest": 1, "arm": 2, "waist": 3, "leg": 4}
+        keys = self._armor_by_series.get(series) or []
+        pieces = [self.armor[k] for k in keys if k in self.armor]
+        pieces.sort(
+            key=lambda p: (order.get(p.get("part") or "", 9), p.get("name") or "")
+        )
+        return pieces
+
+    def armor_for_skill(self, skill: str) -> list[dict]:
+        """提供某个技能的防具，按该防具提供的等级降序。
+
+        返回的每项是「防具记录 + level」的浅拷贝，方便卡片层直接用。
+        实测单个技能最多 112 件，卡片层只展示最高等级的几件、其余给计数，
+        所以这里**不做截断**，截断是展示层的决定。
+        """
+        pairs = self._armor_by_skill.get((skill or "").strip()) or []
+        rows = []
+        for key, level in pairs:
+            piece = self.armor.get(key)
+            if not piece:
+                continue
+            row = dict(piece)
+            row["level"] = level
+            row["key"] = key
+            rows.append(row)
+        rows.sort(
+            key=lambda r: (
+                -int(r.get("level") or 0),
+                -int(r.get("rarity") or 0),
+                r.get("series") or "",
+            )
+        )
+        return rows
+
+    def has_armor(self) -> bool:
+        return bool(self.armor)
+
+    # ---- 荒野（2.0.0）----------------------------------------------------
+
+    def wilds_item(self, name: str) -> dict | None:
+        return self.wilds_items.get((name or "").strip())
+
+    def search_wilds_items(self, query: str, limit: int = 12) -> list[Match]:
+        return self._search(query, self._wilds_item_by_name, self.wilds_items, limit)
+
+    def wilds_monster(self, name: str) -> dict | None:
+        return self.wilds_monsters.get((name or "").strip())
+
+    def search_wilds_monsters(self, query: str, limit: int = 12) -> list[Match]:
+        return self._search(
+            query, self._wilds_monster_by_name, self.wilds_monsters, limit
+        )
+
+    def has_wilds(self) -> bool:
+        return bool(self.wilds_items)
 
     # ---- 内部 -----------------------------------------------------------
 

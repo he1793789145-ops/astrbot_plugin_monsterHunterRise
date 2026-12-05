@@ -560,6 +560,12 @@ def handle_material(snapshot: Snapshot, argument: str) -> CommandResult:
 
     matches = snapshot.search_materials(argument, limit=12)
     if not matches:
+        # 2.0.0：崛起优先，没命中再落到荒野（「辟兽的皮」这类荒野独有素材
+        # 不必先知道它属于哪一作）。仍没命中才报错。
+        if snapshot.has_wilds():
+            wilds = handle_wilds_material(snapshot, argument)
+            if wilds.card is not None:
+                return wilds
         return CommandResult(
             text=f"没有找到名为「{argument}」的素材。可以只输入名字的一部分再试试。"
         )
@@ -569,12 +575,20 @@ def handle_material(snapshot: Snapshot, argument: str) -> CommandResult:
     if len(exact) == 1:
         material = snapshot.material(exact[0].key)
         if material:
-            return CommandResult(card=build_material_card(snapshot, material))
+            return CommandResult(
+                card=_with_wilds_hint(
+                    snapshot, build_material_card(snapshot, material), exact[0].name
+                )
+            )
 
     if len(matches) == 1:
         material = snapshot.material(matches[0].key)
         if material:
-            return CommandResult(card=build_material_card(snapshot, material))
+            return CommandResult(
+                card=_with_wilds_hint(
+                    snapshot, build_material_card(snapshot, material), matches[0].name
+                )
+            )
 
     # 多条候选：列出来让用户挑
     lines = [f"「{argument}」匹配到 {len(matches)} 个素材，请回复更具体的名字："]
@@ -594,6 +608,11 @@ def handle_monster(snapshot: Snapshot, argument: str) -> CommandResult:
 
     matches = snapshot.search_monsters(argument, limit=12)
     if not matches:
+        # 2.0.0：思路同上——崛起没命中就落到荒野
+        if snapshot.has_wilds():
+            wilds = handle_wilds_monster(snapshot, argument)
+            if wilds.card is not None:
+                return wilds
         return CommandResult(
             text=f"没有找到名为「{argument}」的怪物。可以只输入名字的一部分再试试。"
         )
@@ -1198,6 +1217,14 @@ def build_skill_card(snapshot: Snapshot, skill: str, decorations: list[dict]) ->
             footer="孔位等级即珠子能镶嵌的最小孔；技能等级是单颗珠提供的等级",
         )
     )
+
+    # ---- 提供该技能的防具（2.0.0）----
+    # 放在装饰珠之后：查技能的人先看怎么配珠，再看哪套防具自带。
+    armor_section = build_armor_skill_section(snapshot, skill)
+    if armor_section is not None:
+        if armor_section.count != "0 件":
+            metrics.append(("可用防具", armor_section.count.replace("共 ", "")))
+        sections.append(armor_section)
 
     return Card(
         title=skill,
@@ -1988,7 +2015,8 @@ def build_help_card(snapshot: Snapshot, topic: str = "") -> Card:
             glyph="note",
             footer=(
                 f"数据：{stats['materials']} 素材 / {stats['monsters']} 怪物 / "
-                f"{stats['quests']} 任务"
+                f"{stats['quests']} 任务 / {stats['armor']} 防具 / "
+                f"荒野 {stats['wilds_items']} 物品·{stats['wilds_monsters']} 怪"
             ),
         )
     )
@@ -2088,6 +2116,664 @@ def _contextual_suggestions(snapshot: Snapshot, text: str) -> list[str]:
 # 命令表
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# V2.0.0 新增：崛起防具 / 荒野素材与怪物
+# --------------------------------------------------------------------------
+
+# 防具系列卡最多列几件（一套通常 5 件，多出来的说明数据异常）
+MAX_SERIES_PIECES = 8
+# 技能卡里「提供该技能的防具」最多列几件最高等级的
+MAX_ARMOR_FOR_SKILL = 8
+# 荒野卡里按怪物分块的数量上限
+MAX_WILDS_MONSTERS = 8
+
+
+# 孔位用怪猎原生的 ①②③ 记法：表格里一列只有 42px，
+# 「Lv1×2」这种写法会把右边的「龙」耐性挤到一起（实测 -5Lv1×2）。
+SLOT_MARKS = {1: "①", 2: "②", 3: "③", 4: "④"}
+
+
+def _armor_slots_compact(slots: list) -> str:
+    """孔位的紧凑写法：`[1,1]` → `①①`，`[2,1]` → `②①`。"""
+    marks = []
+    for level in slots or []:
+        try:
+            value = int(level)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            marks.append(SLOT_MARKS.get(value, str(value)))
+    return "".join(marks) if marks else "—"
+
+
+def _armor_slots_text(slots: list) -> str:
+    """防具孔位：`decorations` 是「槽位等级」的列表，如 [1,1] = 两个 Lv1 孔。
+
+    注意与武器不同：武器的 `slot_num_list` 是「下标=等级、值=个数」。
+    """
+    if not slots:
+        return "无"
+    counts: dict[int, int] = {}
+    for level in slots:
+        try:
+            value = int(level)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            counts[value] = counts.get(value, 0) + 1
+    if not counts:
+        return "无"
+    return " + ".join(f"Lv{level}×{count}" for level, count in sorted(counts.items()))
+
+
+def _resist_text(piece: dict) -> str:
+    resist = piece.get("resistances") or {}
+    return " ".join(
+        f"{label}{int(resist.get(key) or 0):+d}"
+        for key, label in (
+            ("fire", "火"),
+            ("water", "水"),
+            ("thunder", "雷"),
+            ("ice", "冰"),
+            ("dragon", "龙"),
+        )
+    )
+
+
+def build_armor_card(snapshot: Snapshot, piece: dict) -> Card:
+    """单件防具卡：技能 / 耐性 / 生产素材 / 说明。"""
+    part_label = piece.get("part_label") or piece.get("part") or ""
+    metrics = [
+        ("部位", part_label or "—"),
+        ("稀有度", f"{piece.get('rarity') or 0}"),
+        ("防御", f"{piece.get('defense') or 0}"),
+        ("孔位", _armor_slots_text(piece.get("slots") or [])),
+    ]
+    if piece.get("gender_label"):
+        metrics.append(("限定", piece["gender_label"]))
+
+    sections: list[Section] = []
+
+    # ---- 技能 ----
+    skill_lines: list[Line] = []
+    for skill in piece.get("skills") or []:
+        name = skill.get("name") or ""
+        level = skill.get("level") or 1
+        if name:
+            skill_lines.append(Line.of((f"Lv{level}", "tag"), (name, "body")))
+    sections.append(
+        Section(
+            title="技能",
+            lines=skill_lines,
+            glyph="skill",
+            count=f"{len(skill_lines)} 项" if skill_lines else "",
+            footer="" if skill_lines else "这件防具不提供技能",
+        )
+    )
+
+    # ---- 耐性 ----
+    # 必须整行写成一段：渲染器会把「末段看起来像数值」的内容右对齐，
+    # 拆成多段时最后一个属性（龙）的值会被甩到行尾，和它自己的标签分开。
+    resist = piece.get("resistances") or {}
+    resist_lines = [
+        Line.of(
+            (
+                "　".join(
+                    f"{label}{int(resist.get(key) or 0):+d}"
+                    for key, label in (
+                        ("fire", "火"),
+                        ("water", "水"),
+                        ("thunder", "雷"),
+                        ("ice", "冰"),
+                        ("dragon", "龙"),
+                    )
+                ),
+                "body",
+            )
+        )
+    ]
+    sections.append(Section(title="耐性", lines=resist_lines, glyph="note"))
+
+    # ---- 生产素材 ----
+    material_lines: list[Line] = []
+    for entry in piece.get("materials") or []:
+        name = entry.get("name") or ""
+        if name:
+            material_lines.append(
+                Line.of((name, "body"), (f"×{entry.get('count') or 1}", "value"))
+            )
+    if material_lines:
+        sections.append(
+            Section(
+                title="生产素材",
+                lines=material_lines,
+                glyph="note",
+                count=f"{len(material_lines)} 种",
+                footer="素材掉落用 /mh 素材 <素材名> 查",
+            )
+        )
+
+    if piece.get("description"):
+        sections.append(
+            Section(
+                title="说明",
+                lines=[Line.of((piece["description"], "muted"))],
+                glyph="note",
+            )
+        )
+
+    return Card(
+        title=piece.get("name") or "",
+        subtitle=piece.get("series") or "",
+        sections=sections,
+        badge="防具",
+        rarity=piece.get("rarity"),
+        metrics=metrics,
+        footnote=_footnote(snapshot),
+    )
+
+
+def build_armor_series_card(
+    snapshot: Snapshot, series: str, pieces: list[dict]
+) -> Card:
+    """整套防具卡：五件并排对比 + 穿齐能凑出的技能等级。"""
+    metrics = [
+        ("部位", f"{len(pieces)} 件"),
+        ("最高防御", f"{max((p.get('defense') or 0) for p in pieces)}"),
+        (
+            "技能",
+            f"{len({s.get('name') for p in pieces for s in (p.get('skills') or [])})} 种",
+        ),
+    ]
+
+    sections: list[Section] = []
+
+    # ---- 五件一览（表格）----
+    rows = []
+    for piece in pieces[:MAX_SERIES_PIECES]:
+        resist = piece.get("resistances") or {}
+        rows.append(
+            [
+                piece.get("part_label") or piece.get("part") or "",
+                piece.get("defense") or 0,
+                int(resist.get("fire") or 0),
+                int(resist.get("water") or 0),
+                int(resist.get("thunder") or 0),
+                int(resist.get("ice") or 0),
+                int(resist.get("dragon") or 0),
+                _armor_slots_compact(piece.get("slots") or []),
+            ]
+        )
+    if rows:
+        sections.append(
+            Section(
+                title="五件一览",
+                kind="table",
+                data={
+                    # 表头只对应「数值列」，行名（头/胸/腕/腰/脚）由 row[0] 负责。
+                    # 早先这里多写了一个「部位」表头，整列被推左一格，
+                    # 「孔位」的 ①② 反而落在「龙」下面（用户看到的就是这个）。
+                    "headers": ["防御", "火", "水", "雷", "冰", "龙", "孔位"],
+                    # ①② 在正文字号下正好占满 42px，紧贴邻列；孔位列单独放宽。
+                    "widths": [42, 38, 38, 38, 38, 38, 64],
+                    "rows": rows,
+                },
+                glyph="note",
+                footer="行首为部位；耐性正数为抗性、负数为易伤；孔位用 ①②③ 表示等级，— 表示无孔",
+            )
+        )
+
+    # ---- 穿齐能凑出的技能等级（这是查系列时最想知道的事）----
+    combined: dict[str, int] = {}
+    per_part: dict[str, list[tuple[str, int]]] = {}
+    for piece in pieces:
+        part = piece.get("part_label") or piece.get("part") or ""
+        for skill in piece.get("skills") or []:
+            name = skill.get("name") or ""
+            if not name:
+                continue
+            level = int(skill.get("level") or 1)
+            combined[name] = combined.get(name, 0) + level
+            per_part.setdefault(name, []).append((part, level))
+
+    skill_lines: list[Line] = []
+    for name, total in sorted(combined.items(), key=lambda kv: (-kv[1], kv[0])):
+        max_level = snapshot.skill_effect(name).get("levels") or []
+        cap = f"/{len(max_level)}" if max_level else ""
+        parts = "、".join(f"{part}Lv{level}" for part, level in per_part.get(name, []))
+        # 技能名与「哪几件提供」之间要有分隔，否则会出现
+        # 「墙面移动脚Lv1」这种连读（技能名末字恰好是「移动」）。
+        detail = f"（{parts}）" if parts else ""
+        skill_lines.append(
+            Line.of((f"Lv{total}{cap}", "tag"), (name, "body"), (detail, "muted"))
+        )
+    sections.append(
+        Section(
+            title="穿齐后的技能等级",
+            lines=skill_lines,
+            glyph="skill",
+            count=f"{len(combined)} 种" if combined else "",
+            footer="按本系列各件提供的等级直接相加；上限以技能最大等级为准",
+        )
+    )
+
+    # ---- 生产素材合计 ----
+    totals: dict[str, int] = {}
+    for piece in pieces:
+        for entry in piece.get("materials") or []:
+            name = entry.get("name") or ""
+            if name:
+                totals[name] = totals.get(name, 0) + int(entry.get("count") or 1)
+    if totals:
+        material_lines = [
+            Line.of((name, "body"), (f"×{count}", "value"))
+            for name, count in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        sections.append(
+            Section(
+                title="五件合计所需素材",
+                lines=material_lines,
+                glyph="note",
+                count=f"{len(totals)} 种",
+            )
+        )
+
+    return Card(
+        title=series,
+        subtitle="防具系列",
+        sections=sections,
+        badge="防具",
+        metrics=metrics,
+        footnote=_footnote(snapshot),
+    )
+
+
+def build_armor_skill_section(snapshot: Snapshot, skill: str) -> Section | None:
+    """「提供该技能的防具」分栏。
+
+    实测单个技能最多被 112 件防具提供（「看破」），全列会把卡片撑爆。
+    所以只把**最高等级**的全部列出，低等级的汇总成计数——用户查这个，
+    真正想知道的就是「哪里能弄到最高级」。
+    """
+    rows = snapshot.armor_for_skill(skill)
+    if not rows:
+        # 不能静默省略：数据里没有 ≠ 游戏里没有，必须说清楚是我们的数据缺。
+        # 实测 armor.json 里没有「攻击」「连击」「狂化」等 37 个大师位技能，
+        # 这属于源数据缺口，不是查询失败。
+        return Section(
+            title="提供该技能的防具",
+            lines=[Line.of(("本插件的防具数据里没有提供该技能的防具", "muted"))],
+            glyph="skill",
+            count="0 件",
+            footer="该技能可能只来自装饰珠或护石；防具数据为游戏文件转储，部分大师位技能未收录",
+        )
+
+    top_level = max(row["level"] for row in rows)
+    top = [row for row in rows if row["level"] == top_level]
+    rest = [row for row in rows if row["level"] < top_level]
+
+    lines: list[Line] = []
+    for row in top[:MAX_ARMOR_FOR_SKILL]:
+        name = row.get("name") or ""
+        series = row.get("series") or ""
+        # 系列名通常已经含在件名里（久爱腕甲 / 久爱），再拼一次就成「久爱腕甲久爱」。
+        # 只在确实不含时才补上，且带括号隔开。
+        detail = f"（{series}）" if series and series not in name else ""
+        lines.append(
+            Line.of((f"Lv{row['level']}", "tag"), (name, "body"), (detail, "muted"))
+        )
+    if len(top) > MAX_ARMOR_FOR_SKILL:
+        lines.append(
+            Line.of((f"　…另有 {len(top) - MAX_ARMOR_FOR_SKILL} 件同级防具", "muted"))
+        )
+
+    if rest:
+        counts: dict[int, int] = {}
+        for row in rest:
+            counts[row["level"]] = counts.get(row["level"], 0) + 1
+        summary = "、".join(
+            f"Lv{level} {count} 件"
+            for level, count in sorted(counts.items(), reverse=True)
+        )
+        lines.append(Line.of((f"　更低等级：{summary}", "muted")))
+
+    return Section(
+        title="提供该技能的防具",
+        lines=lines,
+        glyph="skill",
+        count=f"共 {len(rows)} 件",
+        footer=f"按等级降序；只展开最高等级 Lv{top_level}，其余折叠成计数",
+    )
+
+
+# ---- 荒野 ----------------------------------------------------------------
+
+
+def _group_wilds_sources(sources: list[dict]) -> list[dict]:
+    """把同怪物、同等级、同方式的记录合并成一条。
+
+    「目标报酬」在数据里会有多个档位（3% / 7% / 100%），它们分属不同任务，
+    站点没给任务名，所以这里**并列档位**而不是取平均或取最大。
+    """
+    buckets: dict[tuple[str, str, str], dict] = {}
+    order: list[tuple[str, str, str]] = []
+    for source in sources:
+        key = (
+            source.get("monster") or "",
+            source.get("rank_label") or "",
+            source.get("kind_label") or "",
+        )
+        if key not in buckets:
+            buckets[key] = {
+                "monster": key[0],
+                "rank_label": key[1],
+                "kind_label": key[2],
+                "chances": [],
+                "quantity": 1,
+            }
+            order.append(key)
+        entry = buckets[key]
+        entry["chances"].append(float(source.get("chance") or 0))
+        entry["quantity"] = max(entry["quantity"], int(source.get("quantity") or 1))
+    out = []
+    for key in order:
+        entry = buckets[key]
+        entry["chances"] = sorted(set(entry["chances"]), reverse=True)
+        out.append(entry)
+    return out
+
+
+def _chance_list_text(chances: list[float]) -> str:
+    if len(chances) <= 1:
+        return _fmt_chance(chances[0]) if chances else ""
+    return " / ".join(_fmt_chance(value) for value in chances) + "（分属不同任务）"
+
+
+def build_wilds_material_card(snapshot: Snapshot, item: dict) -> Card:
+    """荒野素材卡：获取方式（按怪物分块）+ 采集地点。"""
+    name = item.get("name") or ""
+    generated = _group_wilds_sources(item.get("sources") or [])
+
+    by_monster: dict[str, list[dict]] = {}
+    for entry in generated:
+        by_monster.setdefault(entry["monster"], []).append(entry)
+
+    metrics = [
+        ("稀有度", f"{item.get('rarity') or 0}"),
+        ("类型", item.get("type_label") or "—"),
+        ("售价", f"{item.get('sell') or 0}z"),
+        ("持有", f"{item.get('carry') or 0}"),
+    ]
+
+    sections: list[Section] = []
+
+    # ---- 获取方式 ----
+    shown = 0
+    for monster, entries in by_monster.items():
+        if shown >= MAX_WILDS_MONSTERS:
+            break
+        lines: list[Line] = []
+        for entry in entries:
+            lines.append(
+                Line.of(
+                    (entry["rank_label"], "rank"),
+                    (entry["kind_label"], "body"),
+                    (_chance_list_text(entry["chances"]), "chance"),
+                )
+            )
+        sections.append(
+            Section(
+                title=monster,
+                lines=lines,
+                glyph="claw",
+                count=f"{len(entries)} 种方式",
+            )
+        )
+        shown += 1
+    if len(by_monster) > shown:
+        sections.append(
+            Section(
+                title="其它怪物",
+                lines=[
+                    Line.of(
+                        (
+                            f"另有 {len(by_monster) - shown} 只怪物也会给这个素材",
+                            "muted",
+                        )
+                    )
+                ],
+                glyph="note",
+            )
+        )
+
+    if not by_monster:
+        sections.append(
+            Section(
+                title="获取方式",
+                lines=[Line.of(("暂无掉落记录", "muted"))],
+                glyph="note",
+                footer="该素材没有怪物掉落，请看下面的采集地点或自行调和/购买",
+            )
+        )
+
+    # ---- 采集地点 ----
+    places = item.get("places") or []
+    if places:
+        place_lines = [
+            Line.of(
+                (place.get("map") or "", "body"),
+                (
+                    f"约 {place['count']} 处" if place.get("count") else "可采集",
+                    "value",
+                ),
+            )
+            for place in places
+        ]
+        sections.append(
+            Section(
+                title="采集地点",
+                lines=place_lines,
+                glyph="map",
+                count=f"{len(places)} 个区域",
+                footer="只到区域与数量，精确点位由互动地图提供",
+            )
+        )
+
+    # ---- 说明 ----
+    if item.get("description"):
+        sections.append(
+            Section(
+                title="说明",
+                lines=[Line.of((item["description"], "muted"))],
+                glyph="note",
+            )
+        )
+
+    return Card(
+        title=name,
+        sections=sections,
+        badge="荒野",
+        masthead="MONSTER HUNTER WILDS",
+        rarity=item.get("rarity"),
+        metrics=metrics,
+        footnote="荒野 · 数据来自第三方图鉴（非游戏内直读）",
+    )
+
+
+def build_wilds_monster_card(snapshot: Snapshot, monster: dict) -> Card:
+    """荒野怪物卡：按下位 / 上位分块列出掉落表。"""
+    drops = monster.get("drops") or []
+    by_rank: dict[str, list[dict]] = {}
+    for drop in drops:
+        by_rank.setdefault(drop.get("rank_label") or "上位", []).append(drop)
+
+    metrics = [
+        ("种类", "小型怪" if monster.get("kind") == "small" else "大型怪"),
+        ("掉落素材", f"{len({d.get('item') for d in drops})} 种"),
+        ("记录", f"{len(drops)} 条"),
+    ]
+    if monster.get("species"):
+        metrics.insert(0, ("兽种", monster["species"]))
+
+    sections: list[Section] = []
+    for rank_label in ("下位", "上位"):
+        entries = by_rank.get(rank_label)
+        if not entries:
+            continue
+        lines = [
+            Line.of(
+                (drop.get("kind_label") or "", "tag"),
+                (drop.get("item") or "", "body"),
+                (_fmt_chance(drop.get("chance")), "chance"),
+            )
+            for drop in entries
+        ]
+        sections.append(
+            Section(
+                title=f"{rank_label}素材",
+                lines=lines,
+                glyph="note",
+                count=f"{len(entries)} 条",
+            )
+        )
+
+    if not sections:
+        sections.append(
+            Section(
+                title="掉落",
+                lines=[Line.of(("暂无掉落记录", "muted"))],
+                glyph="note",
+                footer="该目标没有可采集的素材掉落",
+            )
+        )
+
+    return Card(
+        title=monster.get("name") or "",
+        sections=sections,
+        badge="荒野",
+        masthead="MONSTER HUNTER WILDS",
+        metrics=metrics,
+        footnote="荒野 · 同一分类下的多个概率分属不同任务；部位破坏不细分部位名",
+    )
+
+
+def handle_armor(snapshot: Snapshot, argument: str) -> CommandResult:
+    """`/mh 防具 <全名>` 出单件卡；`/mh 防具 <系列名>` 出整套对比卡。"""
+    if not snapshot.has_armor():
+        return CommandResult(
+            text="防具数据尚未就绪。请用 tools/rebuild_snapshot.py 重新生成快照。"
+        )
+    if not argument:
+        return CommandResult(
+            text="用法：/mh 防具 <防具名 或 系列名>\n"
+            "例如：/mh 防具 炎火装束【头巾】\n"
+            "　　　/mh 防具 炎火装束（看整套）"
+        )
+
+    # 先按全名找
+    matches = snapshot.search_armor(argument, limit=12)
+    exact = [m for m in matches if m.score == 0]
+    if len(exact) >= 1:
+        # 同名男女款会命中多条，出第一件并提示另一性别
+        piece = snapshot.armor.get(exact[0].key)
+        if piece:
+            return CommandResult(card=build_armor_card(snapshot, piece))
+
+    # 再按系列名找
+    series_list = snapshot.match_armor_series(argument)
+    if len(series_list) == 1:
+        pieces = snapshot.armor_in_series(series_list[0])
+        if pieces:
+            return CommandResult(
+                card=build_armor_series_card(snapshot, series_list[0], pieces)
+            )
+
+    if len(matches) == 1:
+        piece = snapshot.armor.get(matches[0].key)
+        if piece:
+            return CommandResult(card=build_armor_card(snapshot, piece))
+
+    # 仍有多个候选
+    candidates = [m.name for m in matches[:8]]
+    if series_list:
+        candidates += [f"{name}（系列）" for name in series_list[:4]]
+    if candidates:
+        lines = [f"「{argument}」匹配到多个防具/系列，请回复更具体的名字："]
+        lines += [f"· {name}" for name in candidates]
+        lines.append("")
+        lines.append("查整套用系列名，查单件用全名")
+        return CommandResult(text="\n".join(lines))
+
+    return CommandResult(
+        text=f"没有找到名为「{argument}」的防具。可以只输入系列名（如「炎火装束」）再试试。"
+    )
+
+
+def handle_wilds_material(snapshot: Snapshot, argument: str) -> CommandResult:
+    if not snapshot.has_wilds():
+        return CommandResult(
+            text="荒野数据尚未就绪。请用 tools/rebuild_snapshot.py 重新生成快照。"
+        )
+    if not argument:
+        return CommandResult(
+            text="用法：/mh 荒野素材 <素材名>\n例如：/mh 荒野素材 辟兽的皮"
+        )
+
+    matches = snapshot.search_wilds_items(argument, limit=12)
+    if not matches:
+        return CommandResult(
+            text=f"没有找到名为「{argument}」的荒野素材。可以只输入名字的一部分再试试。"
+        )
+
+    exact = [m for m in matches if m.score == 0]
+    target = exact[0] if exact else (matches[0] if len(matches) == 1 else None)
+    if target is not None:
+        item = snapshot.wilds_item(target.name)
+        if item:
+            return CommandResult(card=build_wilds_material_card(snapshot, item))
+
+    lines = [f"「{argument}」匹配到 {len(matches)} 个荒野物品，请回复更具体的名字："]
+    for match in matches:
+        item = snapshot.wilds_item(match.name) or {}
+        lines.append(f"· {match.name}（{item.get('type_label') or '—'}）")
+    lines.append("")
+    lines.append("例如：/mh 荒野素材 " + matches[0].name)
+    return CommandResult(text="\n".join(lines))
+
+
+def handle_wilds_monster(snapshot: Snapshot, argument: str) -> CommandResult:
+    if not snapshot.has_wilds():
+        return CommandResult(
+            text="荒野数据尚未就绪。请用 tools/rebuild_snapshot.py 重新生成快照。"
+        )
+    if not argument:
+        return CommandResult(
+            text="用法：/mh 荒野怪物 <怪物名>\n例如：/mh 荒野怪物 辟兽"
+        )
+
+    matches = snapshot.search_wilds_monsters(argument, limit=12)
+    if not matches:
+        return CommandResult(
+            text=f"没有找到名为「{argument}」的荒野怪物。可以只输入名字的一部分再试试。"
+        )
+
+    exact = [m for m in matches if m.score == 0]
+    target = exact[0] if exact else (matches[0] if len(matches) == 1 else None)
+    if target is not None:
+        monster = snapshot.wilds_monster(target.name)
+        if monster:
+            return CommandResult(card=build_wilds_monster_card(snapshot, monster))
+
+    lines = [f"「{argument}」匹配到 {len(matches)} 只荒野怪物，请回复更具体的名字："]
+    for match in matches:
+        monster = snapshot.wilds_monster(match.name) or {}
+        kind = "小型怪" if monster.get("kind") == "small" else "大型怪"
+        lines.append(f"· {match.name}（{kind}）")
+    lines.append("")
+    lines.append("例如：/mh 荒野怪物 " + matches[0].name)
+    return CommandResult(text="\n".join(lines))
+
+
 COMMANDS: list[Command] = [
     Command(
         name="素材",
@@ -2132,7 +2818,7 @@ COMMANDS: list[Command] = [
     Command(
         name="技能",
         usage="/mh 技能 <技能名或素材名>",
-        summary="某个技能有哪些装饰珠（含配方）/ 某素材能做哪些装饰珠",
+        summary="某个技能有哪些装饰珠（含配方）、哪些防具自带该技能 / 某素材能做哪些装饰珠",
         handler=handle_skill,
         examples=("/mh 技能 攻击", "/mh 技能 修罗原珠"),
     ),
@@ -2151,6 +2837,27 @@ COMMANDS: list[Command] = [
         examples=("/mh 成就", "/mh 成就 护符", "/mh 成就 百龙"),
     ),
     Command(
+        name="荒野素材",
+        usage="/mh 荒野素材 <素材名>",
+        summary="《怪物猎人 荒野》素材的获取方式（下位/上位、方式、概率）与采集地点",
+        handler=handle_wilds_material,
+        examples=("/mh 荒野素材 辟兽的皮", "/mh 荒野素材 天堑芦荟"),
+    ),
+    Command(
+        name="荒野怪物",
+        usage="/mh 荒野怪物 <怪物名>",
+        summary="《怪物猎人 荒野》怪物的掉落表（含小型怪）",
+        handler=handle_wilds_monster,
+        examples=("/mh 荒野怪物 辟兽", "/mh 荒野怪物 盔速龙"),
+    ),
+    Command(
+        name="防具",
+        usage="/mh 防具 <防具名 或 系列名>",
+        summary="防具的防御/耐性/技能/孔位/生产素材；写系列名看整套五件与合计技能",
+        handler=handle_armor,
+        examples=("/mh 防具 炎火装束【头巾】", "/mh 防具 炎火装束"),
+    ),
+    Command(
         name="help",
         usage="/mh help [指令]",
         summary="显示全部指令；加指令名看示例",
@@ -2166,7 +2873,8 @@ COMMAND_INDEX: dict[str, Command] = {
 # 帮助列表的分组（只影响展示顺序，不影响指令注册）
 HELP_GROUPS = (
     ("查素材与怪物", ("素材", "怪物", "肉质", "任务")),
-    ("查装备", ("武器", "技能", "装饰品")),
+    ("查装备", ("武器", "技能", "装饰品", "防具")),
+    ("查荒野（Wilds）", ("荒野素材", "荒野怪物")),
     ("查成就与帮助", ("成就", "help")),
 )
 
@@ -2214,7 +2922,9 @@ def render_help(snapshot: Snapshot, topic: str = "") -> str:
 
     stats = snapshot.stats()
     lines.append(
-        f"数据：{stats['materials']} 素材 / {stats['monsters']} 怪物 / {stats['quests']} 任务"
+        f"数据：{stats['materials']} 素材 / {stats['monsters']} 怪物 / "
+        f"{stats['quests']} 任务 / {stats['armor']} 防具 / "
+        f"荒野 {stats['wilds_items']} 物品·{stats['wilds_monsters']} 怪"
     )
     sample = snapshot.rare_material_names(2)
     if sample:
@@ -2284,6 +2994,22 @@ def _type_label(item_type: str) -> str:
     if not item_type:
         return ""
     return TYPE_LABELS.get(item_type, item_type)
+
+
+def _with_wilds_hint(snapshot: Snapshot, card: Card, name: str) -> Card:
+    """两作同名素材时，在脚注里提示荒野也有一条。
+
+    实测崛起 1487 条素材与荒野 774 条之间有 **108 个重名**（大地结晶、
+    火药草、打消果实…）。默认先给崛起（向后兼容老用户），但不能让用户
+    以为荒野没有这条——所以提示放在脚注里，不额外多发一条消息。
+    """
+    if not snapshot.has_wilds():
+        return card
+    if not snapshot.wilds_item(name):
+        return card
+    hint = f"荒野也有同名素材，用 /mh 荒野素材 {name} 查看"
+    card.footnote = f"{card.footnote} · {hint}" if card.footnote else hint
+    return card
 
 
 def _footnote(snapshot: Snapshot) -> str:

@@ -98,6 +98,23 @@ QUERIES = [
     ("素材", ""),
     ("不存在的子命令", ""),
     ("素材", "绝对不存在的素材名"),
+    # V2.0.0：崛起防具
+    ("防具", "炎火装束"),  # 系列名 -> 五件对比卡
+    ("防具", "冥渊缠铠"),  # 有孔位的系列
+    ("防具", "炎火装束【头巾】"),  # 全名 -> 单件卡
+    ("防具", "绝对不存在的防具"),
+    # V2.0.0：荒野（素材 / 怪物）
+    ("荒野素材", "辟兽的皮"),
+    ("荒野素材", "龙玉"),  # 多怪物并列
+    ("荒野素材", "天堑芦荟"),  # 地图采集物：必须有采集地点
+    ("荒野素材", "盔速龙黄铜"),  # 小动物素材
+    ("荒野素材", "沙胡椒果实"),  # 特产
+    ("荒野怪物", "辟兽"),
+    ("荒野怪物", "盔速龙"),  # 小型怪
+    # V2.0.0：技能卡新增「提供该技能的防具」分栏
+    ("技能", "看破"),  # 112 件防具提供，最高 Lv4
+    ("技能", "攻击"),  # 曾因 armor.json 缺技能列而查不到防具
+    ("技能", "激励"),  # 确实没有防具提供，卡片要显式说明
 ]
 
 # 这些查询的结果必须包含指定小节/关键词，否则视为回归。
@@ -134,7 +151,15 @@ REQUIRED_SECTIONS = {
     "修罗原珠": ["可做装饰珠", "素材："],
     # V1.4.1：技能效果（总述 + 逐等级）。
     # 用「指令 参数」作键 —— 单独的「攻击」已被上面那条占用。
-    "技能 攻击": ["效果", "提高玩家的攻击力", "攻击力+3", "Lv7"],
+    "技能 攻击": [
+        "效果",
+        "提高玩家的攻击力",
+        "攻击力+3",
+        "Lv7",
+        # V2.0.0：armor.json 的 skills 字段缺「攻击」，曾导致这一栏查不到防具
+        "提供该技能的防具",
+        "按等级降序",
+    ],
     "技能 痛恨一击": ["效果", "负会心发动时"],
     # V1.4.0：分部位肉质（同一个怪物名在「怪物」与「肉质」下断言不同，
     # 所以这几条用「指令 参数」作键）
@@ -186,6 +211,21 @@ REQUIRED_SECTIONS = {
     "素材 漂亮的尻子玉": ["河童蛙"],
     # /mh help <指令> 展开示例
     "help 武器": ["/mh 武器 怪异化的皮"],
+    # ---- V2.0.0 ----
+    "防具 炎火装束": ["五件一览", "穿齐后的技能等级", "五件合计所需素材"],
+    "防具 冥渊缠铠": ["五件一览", "孔位", "①②"],
+    "防具 炎火装束【头巾】": ["技能", "耐性", "生产素材", "防御"],
+    # 技能卡的两条底线：有防具时要列出来；没有时要**明确说明**，不许静默省略
+    # 「攻击」曾经因为 armor.json 缺技能列而查不到防具，靠 Kiranico 的技能列修好了，
+    # 这条断言就是防它再退回去。
+    "技能 看破": ["提供该技能的防具", "共 112 件", "炎之封眼"],
+    # 仍有 4 个技能（气血觉醒/激励/缓冲/迅之气息）没有任何防具，必须显式说明
+    "技能 激励": ["提供该技能的防具", "没有提供该技能的防具"],
+    # 荒野素材：下位/上位、方式、概率都要在
+    "荒野素材 辟兽的皮": ["辟兽", "下位", "剥取", "35%"],
+    "荒野素材 龙玉": ["目标报酬"],
+    "荒野怪物 辟兽": ["下位", "上位"],
+    "荒野怪物 盔速龙": ["下位", "目标报酬"],
 }
 
 
@@ -289,6 +329,93 @@ def check_platform_layer() -> int:
         else:
             print(f"  [失败] 缓存剪枝后剩 {left} 张（期望 {_render.KEEP_CARD_FILES}）")
             failures += 1
+
+    print()
+    return failures
+
+
+def check_extra_tables() -> int:
+    """V2.0.0：守住「地图收集物 / 特产 / 小动物素材」三类不许整批丢失。
+
+    这三类曾经在崛起侧真实丢失过（结算道具被类型过滤挡在快照外），
+    用户这次也特别点名。所以不靠人工目视，直接用数据断言把它们钉住。
+    """
+    print("===== 防具与荒野数据 =====")
+    try:
+        snapshot = load_snapshot()
+    except SnapshotError as exc:
+        print(f"  [失败] 快照加载失败：{exc}")
+        return 1
+
+    failures = 0
+
+    def _ok(label: str, condition: bool, detail: str = "") -> None:
+        nonlocal failures
+        if condition:
+            print(f"  [通过] {label}{('：' + detail) if detail else ''}")
+        else:
+            print(f"  [失败] {label}{('：' + detail) if detail else ''}")
+            failures += 1
+
+    # ---- 崛起防具 ----
+    _ok("防具表存在", snapshot.has_armor(), f"{len(snapshot.armor)} 件")
+    series = snapshot.match_armor_series("炎火装束")
+    _ok("系列名可匹配", bool(series), series[0] if series else "无")
+    pieces = snapshot.armor_in_series(series[0]) if series else []
+    _ok("整套含 5 件", len(pieces) >= 5, f"{len(pieces)} 件")
+    armor_skill = snapshot.armor_for_skill("看破")
+    _ok("技能→防具索引可用", bool(armor_skill), f"看破 {len(armor_skill)} 件")
+    _ok(
+        "最高等级排在前面",
+        bool(armor_skill)
+        and armor_skill[0]["level"] == max(row["level"] for row in armor_skill),
+    )
+    _ok("防具孔位可读", any(p.get("slots") for p in pieces), "有带孔位的件")
+
+    # ---- 荒野：三类必须都有数据 ----
+    _ok("荒野物品表存在", snapshot.has_wilds(), f"{len(snapshot.wilds_items)} 种")
+    _ok(
+        "荒野怪物表存在",
+        bool(snapshot.wilds_monsters),
+        f"{len(snapshot.wilds_monsters)} 只",
+    )
+
+    buckets = {
+        # (标签, 代表物品)
+        "地图收集物": "天堑芦荟",
+        "特产": "沙胡椒果实",
+        "小动物素材": "盔速龙黄铜",
+        "大型怪素材": "辟兽的皮",
+    }
+    for label, name in buckets.items():
+        item = snapshot.wilds_item(name)
+        if item is None:
+            _ok(f"{label}「{name}」收录", False, "物品表里没有")
+            continue
+        has_source = bool(item.get("sources"))
+        has_place = bool(item.get("places"))
+        _ok(
+            f"{label}「{name}」可查",
+            has_source or has_place,
+            f"来源 {len(item.get('sources') or [])} 条 / 地点 {len(item.get('places') or [])} 条",
+        )
+
+    # 下位记录必须真的进来（kiranico 只给上位，靠 gamertw 补）
+    low = sum(
+        1
+        for item in snapshot.wilds_items.values()
+        for source in item.get("sources") or []
+        if source.get("rank_label") == "下位"
+    )
+    _ok("下位掉落记录", low > 300, f"{low} 条")
+
+    # 小型怪不能被当成大型怪
+    small = [m for m in snapshot.wilds_monsters.values() if m.get("kind") == "small"]
+    _ok("小型怪已识别", len(small) >= 20, f"{len(small)} 只")
+
+    # 子命令能被 dispatch 认出来
+    for name in ("防具", "荒野素材", "荒野怪物"):
+        _ok(f"指令「{name}」已注册", name in cmd.COMMAND_INDEX)
 
     print()
     return failures

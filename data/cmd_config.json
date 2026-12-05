@@ -210,8 +210,8 @@
   "dashboard": {
     "enable": true,
     "username": "astrbot",
-    "password": "437d78ab25265dae89f0f13eb7671db5",
-    "pbkdf2_password": "pbkdf2_sha256$600000$03bfb439a11b6bdc769dc823f793c289$31530adf7d7ac69bb2c09e9699921d48a5f959257621b0400f564b81be352ff9",
+    "password": "3942016eb082576753df0ff94d035807",
+    "pbkdf2_password": "pbkdf2_sha256$600000$3501cb99f8d1dbb2723cf7bea1c412f7$c861ad633c4352f5e9f24c1659f4d1e5e6efc6bb76ac12f8a047217604ada637",
     "password_storage_upgraded": true,
     "password_change_required": true,
     "jwt_secret": "",

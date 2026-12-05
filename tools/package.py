@@ -38,11 +38,23 @@ INCLUDE_FILES = (
     "tools/rebuild_snapshot.py",
     "tools/selftest.py",
     "tools/verify_astrbot_args.py",
+    # V2.0.0：防具与荒野的抓取/合并步骤
+    "tools/fetch_rise_armor.py",
+    "tools/fetch_wilds.py",
+    "tools/fetch_wilds_gamertw.py",
+    "tools/merge_extra.py",
     "data/plugin_data/mh_material/snapshot.json",
 )
 
 # 明确排除（即使将来放进目录也不打进去）
-EXCLUDE_DIRS = {"__pycache__", "_selftest_out", ".git"}
+EXCLUDE_DIRS = {
+    "__pycache__",
+    "_selftest_out",
+    ".git",
+    # 抓取缓存体积很大（荒野的那份有 600+ 个 HTML），不该进插件包
+    "_wilds_cache",
+    "_rise_cache",
+}
 
 
 def collect() -> list[Path]:

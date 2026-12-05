@@ -221,6 +221,8 @@ class Card:
     # 它取代了此前用中缀点拼接的 subtitle —— 「A · B · C」是最像
     # 生成式模板的一处写法，且竖线分隔更省高度、更易扫读。
     metrics: list[tuple[str, str]] = field(default_factory=list)
+    # 报头的拉丁文字。2.0.0 起荒野的卡片不能再用 RISE 的抬头。
+    masthead: str = "MONSTER HUNTER RISE"
 
 
 # --------------------------------------------------------------------------
@@ -1006,7 +1008,7 @@ class LedgerRenderer:
         )
         canvas.tracked(
             (MARGIN + crest + 12, cursor + 10),
-            "MONSTER HUNTER RISE",
+            card.masthead or "MONSTER HUNTER RISE",
             self.f_masthead,
             COLORS["gold"],
             tracking=3.2,
@@ -1332,8 +1334,17 @@ class LedgerRenderer:
         label_left = MARGIN + 6
         number_width = 42.0
         grid_left = label_left
+        # 列宽：默认所有数字列等宽；`data["widths"]` 可逐列指定（如「孔位」列要宽一点）。
+        widths = section.data.get("widths") or []
+        if len(widths) != len(headers) or not widths:
+            widths = [number_width] * len(headers)
         # 数字列从右缘往左排，保证表格右缘与正文对齐
-        number_left = self.width - MARGIN - 6 - number_width * len(headers)
+        starts: list[float] = []
+        cursor_x = self.width - MARGIN - 6 - sum(widths)
+        number_left = cursor_x
+        for width in widths:
+            starts.append(cursor_x)
+            cursor_x += width
 
         # ---- 分组标签（可选）----
         if any(group.get("name") for group in groups):
@@ -1345,8 +1356,9 @@ class LedgerRenderer:
                 )
                 if not name or not isinstance(start, int) or not isinstance(end, int):
                     continue
-                left = number_left + number_width * start
-                right = number_left + number_width * (end + 1)
+                left = starts[start] if start < len(starts) else number_left
+                last = min(end, len(starts) - 1)
+                right = starts[last] + widths[last] if last >= 0 else left
                 width = canvas.textlength(name, self.f_tag)
                 canvas.text(
                     ((left + right - width) / 2, y),
@@ -1359,10 +1371,11 @@ class LedgerRenderer:
         # ---- 表头 ----
         header_y = y
         for index, text in enumerate(headers):
-            cell_x = number_left + number_width * index
+            cell_x = starts[index] if index < len(starts) else number_left
+            cell_w = widths[index] if index < len(widths) else number_width
             width = canvas.textlength(text, self.f_small)
             canvas.text(
-                (cell_x + (number_width - width) / 2, header_y),
+                (cell_x + (cell_w - width) / 2, header_y),
                 text,
                 self.f_small,
                 COLORS["muted"],
@@ -1372,7 +1385,7 @@ class LedgerRenderer:
             start = group.get("start")
             if not isinstance(start, int) or not start:
                 continue
-            left = number_left + number_width * start
+            left = starts[start] if start < len(starts) else number_left
             canvas.line(
                 [(left, header_y - (FONT_SMALL if groups else 0)), (left, header_y)],
                 LEDGER["hair"],
@@ -1401,9 +1414,22 @@ class LedgerRenderer:
             name = str(row[0]) if row else ""
             canvas.text((grid_left, y), name, self.f_body, COLORS["text"])
             for column, value in enumerate(row[1:]):
-                if not isinstance(value, int):
+                cell_x = starts[column] if column < len(starts) else number_left
+                cell_w = widths[column] if column < len(widths) else number_width
+                if isinstance(value, bool) or not isinstance(value, int):
+                    # 文字单元格（如防具的「孔位」列）居中画出。
+                    # 早先这里直接跳过非 int，导致整列空白。
+                    if value in (None, ""):
+                        continue
+                    text = str(value)
+                    width = canvas.textlength(text, self.f_body)
+                    canvas.text(
+                        (cell_x + (cell_w - width) / 2, y),
+                        text,
+                        self.f_body,
+                        COLORS["text"],
+                    )
                     continue
-                cell_x = number_left + number_width * column
                 text = str(value)
                 width = canvas.textlength(text, self.f_body)
                 color = COLORS["text"]
@@ -1417,7 +1443,7 @@ class LedgerRenderer:
                 ):
                     color = LEDGER["weak"]
                 canvas.text(
-                    (cell_x + (number_width - width) / 2, y), text, self.f_body, color
+                    (cell_x + (cell_w - width) / 2, y), text, self.f_body, color
                 )
             y += band + ROW_GAP
 
